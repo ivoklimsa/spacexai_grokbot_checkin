@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Project } from "@/lib/types";
 
 type ProjectListResponse = { projects?: Project[]; error?: string };
@@ -34,7 +34,7 @@ function sameProjectFields(a: Project, b: Project): boolean {
   );
 }
 
-export function AdminProjectsBoard() {
+export function AdminProjectsBoard({ active }: { active: boolean }) {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -47,14 +47,29 @@ export function AdminProjectsBoard() {
   const [editWebUrl, setEditWebUrl] = useState("");
   const [savingId, setSavingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const mutationEpoch = useRef(0);
+  const busyRef = useRef(false);
+
+  const busy = resetting || savingId !== null || deletingId !== null;
+  busyRef.current = busy;
 
   useEffect(() => {
+    if (!active || busy) return;
+
     let cancelled = false;
+    const epochAtStart = mutationEpoch.current;
+
     void (async () => {
       try {
         const response = await fetch("/api/projects", { cache: "no-store" });
         const data = (await response.json()) as ProjectListResponse;
-        if (cancelled) return;
+        if (
+          cancelled ||
+          busyRef.current ||
+          mutationEpoch.current !== epochAtStart
+        ) {
+          return;
+        }
         if (!response.ok) {
           setLoadError(data.error ?? "Couldn't load projects");
           setProjects(null);
@@ -63,15 +78,22 @@ export function AdminProjectsBoard() {
         setProjects(data.projects ?? []);
         setLoadError(null);
       } catch {
-        if (cancelled) return;
+        if (
+          cancelled ||
+          busyRef.current ||
+          mutationEpoch.current !== epochAtStart
+        ) {
+          return;
+        }
         setLoadError("Couldn't load projects");
         setProjects(null);
       }
     })();
+
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [active, busy]);
 
   async function refreshList() {
     const response = await fetch("/api/projects", { cache: "no-store" });
@@ -81,6 +103,10 @@ export function AdminProjectsBoard() {
     }
     setProjects(data.projects ?? []);
     setLoadError(null);
+  }
+
+  function beginMutation() {
+    mutationEpoch.current += 1;
   }
 
   function startEdit(project: Project) {
@@ -126,6 +152,7 @@ export function AdminProjectsBoard() {
       return;
     }
 
+    beginMutation();
     setSavingId(project.id);
     setError(null);
     setProjects((prev) =>
@@ -175,6 +202,7 @@ export function AdminProjectsBoard() {
   }
 
   async function deleteOne(project: Project) {
+    beginMutation();
     setDeletingId(project.id);
     setError(null);
     if (editingId === project.id) cancelEdit();
@@ -205,6 +233,7 @@ export function AdminProjectsBoard() {
   }
 
   async function removeAll() {
+    beginMutation();
     setResetting(true);
     setError(null);
     setConfirmRemoveAll(false);
@@ -235,8 +264,6 @@ export function AdminProjectsBoard() {
       setResetting(false);
     }
   }
-
-  const busy = resetting || savingId !== null || deletingId !== null;
   const canRemoveAll = projects !== null && projects.length > 0;
 
   return (
