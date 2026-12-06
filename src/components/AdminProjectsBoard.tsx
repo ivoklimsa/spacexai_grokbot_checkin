@@ -38,6 +38,7 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Only Cancel / Confirm (removeAll) clear this — never the active-tab refetch.
   const [confirmRemoveAll, setConfirmRemoveAll] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
