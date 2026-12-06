@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Project } from "@/lib/types";
 
 type ProjectListResponse = { projects?: Project[]; error?: string };
@@ -49,17 +49,17 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [reloading, setReloading] = useState(false);
-  const mutationEpoch = useRef(0);
-  const busyRef = useRef(false);
+  const requestSeq = useRef(0);
 
   const busy = resetting || savingId !== null || deletingId !== null;
-  busyRef.current = busy;
 
-  async function applyProjectsFetch(isStale: () => boolean): Promise<void> {
+  // Last-request-wins for every GET path (tab activate, Retry, post-mutation).
+  const load = useCallback(async () => {
+    const seq = ++requestSeq.current;
     try {
       const response = await fetch("/api/projects", { cache: "no-store" });
       const data = (await response.json()) as ProjectListResponse;
-      if (isStale()) return;
+      if (seq !== requestSeq.current) return;
       if (!response.ok) {
         // Keep the last good list; stay null only before the first success.
         setLoadError(data.error ?? "Couldn't load projects");
@@ -68,54 +68,33 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
       setProjects(data.projects ?? []);
       setLoadError(null);
     } catch {
-      if (isStale()) return;
+      if (seq !== requestSeq.current) return;
       setLoadError("Couldn't load projects");
     }
-  }
+  }, []);
 
   useEffect(() => {
     if (!active || busy) return;
-
-    let cancelled = false;
-    const epochAtStart = mutationEpoch.current;
-
-    void applyProjectsFetch(
-      () =>
-        cancelled ||
-        busyRef.current ||
-        mutationEpoch.current !== epochAtStart,
-    );
-
+    void load();
     return () => {
-      cancelled = true;
+      // Drop in-flight activation/Retry responses on deactivate or busy flip.
+      requestSeq.current += 1;
     };
-  }, [active, busy]);
-
-  async function refreshList() {
-    const response = await fetch("/api/projects", { cache: "no-store" });
-    const data = (await response.json()) as ProjectListResponse;
-    if (!response.ok) {
-      throw new Error(data.error ?? "Couldn't load projects");
-    }
-    setProjects(data.projects ?? []);
-    setLoadError(null);
-  }
+  }, [active, busy, load]);
 
   async function retryLoad() {
     if (busy || reloading) return;
-    const epochAtStart = mutationEpoch.current;
     setReloading(true);
     try {
-      await applyProjectsFetch(
-        () => busyRef.current || mutationEpoch.current !== epochAtStart,
-      );
+      await load();
     } finally {
       setReloading(false);
     }
   }
 
   function beginMutation() {
-    mutationEpoch.current += 1;
+    // Invalidate any in-flight GET before optimistic list edits apply.
+    requestSeq.current += 1;
   }
 
   function startEdit(project: Project) {
@@ -194,19 +173,12 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
         );
       }
       cancelEdit();
+      await load();
     } catch (err) {
       setMutationError(
         err instanceof Error ? err.message : "Couldn't update project",
       );
-      try {
-        await refreshList();
-      } catch (refreshErr) {
-        setLoadError(
-          refreshErr instanceof Error
-            ? refreshErr.message
-            : "Couldn't load projects",
-        );
-      }
+      await load();
     } finally {
       setSavingId(null);
     }
@@ -227,19 +199,12 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
       if (!response.ok) {
         throw new Error(await readApiError(response, "Couldn't delete project"));
       }
+      await load();
     } catch (err) {
       setMutationError(
         err instanceof Error ? err.message : "Couldn't delete project",
       );
-      try {
-        await refreshList();
-      } catch (refreshErr) {
-        setLoadError(
-          refreshErr instanceof Error
-            ? refreshErr.message
-            : "Couldn't load projects",
-        );
-      }
+      await load();
     } finally {
       setDeletingId(null);
     }
@@ -258,23 +223,14 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
           await readApiError(response, "Couldn't clear project registrations"),
         );
       }
-      setProjects([]);
-      setLoadError(null);
+      await load();
     } catch (err) {
       setMutationError(
         err instanceof Error
           ? err.message
           : "Couldn't clear project registrations",
       );
-      try {
-        await refreshList();
-      } catch (refreshErr) {
-        setLoadError(
-          refreshErr instanceof Error
-            ? refreshErr.message
-            : "Couldn't load projects",
-        );
-      }
+      await load();
     } finally {
       setResetting(false);
     }
