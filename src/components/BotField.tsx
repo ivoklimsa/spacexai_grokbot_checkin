@@ -16,7 +16,8 @@ import { SpawnCloud } from "@/components/SpawnCloud";
 import {
   clearPersistedBots,
   loadBots,
-  mergeBots,
+  removePersistedBot,
+  replacePersistedBots,
   saveBots,
   upsertPersistedBot,
 } from "@/lib/bot-persistence";
@@ -27,7 +28,7 @@ import {
   type ExclusionRect,
   type PhysicsBody,
 } from "@/lib/physics";
-import type { Bot } from "@/lib/types";
+import type { Bot, StreamEvent } from "@/lib/types";
 
 const AVATAR_SIZE = 92;
 const HIT_RADIUS = 48;
@@ -104,9 +105,7 @@ function readLockupExclusion(
 }
 
 type HelloEvent = { type: "hello"; bots: Bot[] };
-type SpawnEvent = { type: "spawn"; bot: Bot };
-type ResetEvent = { type: "reset" };
-type StreamPayload = HelloEvent | SpawnEvent | ResetEvent;
+type StreamPayload = HelloEvent | StreamEvent;
 
 function clamp01(n: number) {
   return Math.min(1, Math.max(0, n));
@@ -186,15 +185,29 @@ export function BotField({
     }
   };
 
-  const upsertBot = (bot: Bot) => {
+  const upsertBot = (bot: Bot, options?: { animateNew?: boolean }) => {
     if (!ephemeral) upsertPersistedBot(bot);
     setBots((prev) => {
-      if (prev.some((b) => b.id === bot.id)) return prev;
-      const next = [...prev, bot];
+      const exists = prev.some((b) => b.id === bot.id);
+      const next = exists
+        ? prev.map((b) => (b.id === bot.id ? bot : b))
+        : [...prev, bot];
       if (!ephemeral) saveBots(next);
       return next;
     });
-    ensureBody(bot.id, { animate: true });
+    if (!bodiesRef.current.has(bot.id)) {
+      ensureBody(bot.id, { animate: options?.animateNew ?? true });
+    }
+  };
+
+  const removeBot = (id: string) => {
+    if (!ephemeral) removePersistedBot(id);
+    setBots((prev) => {
+      const next = prev.filter((b) => b.id !== id);
+      if (!ephemeral) saveBots(next);
+      return next;
+    });
+    bodiesRef.current.delete(id);
   };
 
   const spawnLocal = useCallback(
@@ -233,9 +246,11 @@ export function BotField({
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
 
-    const mergeIncoming = (incoming: Bot[]) => {
-      const merged = mergeBots(loadBots(), incoming);
-      applyBotList(merged, { animateNew: false });
+    // Server list is source of truth for membership and name/avatar fields so
+    // admin delete/update (and cross-instance reconcile) stick across polls.
+    const applyServerList = (incoming: Bot[]) => {
+      if (!ephemeral) replacePersistedBots(incoming);
+      applyBotList(incoming, { animateNew: false });
     };
 
     const pullBots = () => {
@@ -243,7 +258,7 @@ export function BotField({
         .then((r) => r.json())
         .then((data: { bots?: Bot[] }) => {
           if (cancelled || !data.bots) return;
-          mergeIncoming(data.bots);
+          applyServerList(data.bots);
         })
         .catch(() => undefined);
     };
@@ -255,14 +270,29 @@ export function BotField({
         if (cancelled) return;
         try {
           const data = JSON.parse(message.data) as StreamPayload;
-          if (data.type === "hello") {
-            mergeIncoming(data.bots);
-          } else if (data.type === "spawn") {
-            upsertBot(data.bot);
-          } else if (data.type === "reset") {
-            clearPersistedBots();
-            setBots([]);
-            bodiesRef.current.clear();
+          switch (data.type) {
+            case "hello":
+              applyServerList(data.bots);
+              break;
+            case "spawn":
+              upsertBot(data.bot, { animateNew: true });
+              break;
+            case "update":
+              upsertBot(data.bot, { animateNew: false });
+              break;
+            case "delete":
+              removeBot(data.id);
+              break;
+            case "reset":
+              clearPersistedBots();
+              setBots([]);
+              bodiesRef.current.clear();
+              break;
+            default: {
+              const _exhaustive: never = data;
+              void _exhaustive;
+              break;
+            }
           }
         } catch {
           // ignore malformed frames

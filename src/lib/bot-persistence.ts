@@ -55,6 +55,12 @@ export function upsertPersistedBot(bot: Bot) {
   saveBots(next);
 }
 
+export function removePersistedBot(id: string) {
+  if (!canUseStorage() || !id) return;
+  const next = loadBots().filter((bot) => bot.id !== id);
+  saveBots(next);
+}
+
 export function clearPersistedBots() {
   if (!canUseStorage()) return;
   try {
@@ -64,15 +70,29 @@ export function clearPersistedBots() {
   }
 }
 
-/** Union bots by id, keeping the earliest createdAt when both exist. */
+/**
+ * Union bots by id. Later entries win on name/avatar so a server poll can
+ * overwrite a stale localStorage copy after an admin edit.
+ */
 export function mergeBots(a: Bot[], b: Bot[]): Bot[] {
   const map = new Map<string, Bot>();
   for (const bot of [...a, ...b]) {
     if (!isBot(bot)) continue;
     const existing = map.get(bot.id);
-    if (!existing || bot.createdAt < existing.createdAt) {
+    if (!existing) {
       map.set(bot.id, bot);
+      continue;
     }
+    map.set(bot.id, {
+      ...existing,
+      ...bot,
+      createdAt: Math.min(existing.createdAt, bot.createdAt),
+    });
   }
   return Array.from(map.values()).sort((x, y) => x.createdAt - y.createdAt);
+}
+
+/** Replace the local cache with the server list (membership + fields). */
+export function replacePersistedBots(bots: Bot[]) {
+  saveBots(bots.filter(isBot));
 }

@@ -10,11 +10,21 @@ export type SpawnEvent = {
   bot: Bot;
 };
 
+export type UpdateEvent = {
+  type: "update";
+  bot: Bot;
+};
+
+export type DeleteEvent = {
+  type: "delete";
+  id: string;
+};
+
 export type ResetEvent = {
   type: "reset";
 };
 
-export type StreamEvent = SpawnEvent | ResetEvent;
+export type StreamEvent = SpawnEvent | UpdateEvent | DeleteEvent | ResetEvent;
 
 export type Project = {
   id: string;

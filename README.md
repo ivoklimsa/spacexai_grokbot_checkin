@@ -13,7 +13,7 @@ Open [http://localhost:3000](http://localhost:3000) for the clean kiosk (stage, 
 
 [http://localhost:3000/demo](http://localhost:3000/demo) is an **independent client-only sandbox**. Click **+ Spawn** (or press `S` / `/`, or Random) to add bots — that is the only way bots appear on `/demo`. It is not connected to Luma, `/admin`, or `/api/bots`, and it does not use `localStorage`. Refresh clears demo bots by design. `/` and `/admin` are unchanged and still share the live store.
 
-`/admin` lists check-ins. Reset clears check-ins and project registrations.
+`/admin` lists check-ins. Per-row Edit and Delete change or remove one check-in; Remove all clears check-ins and project registrations (with a confirm step).
 
 [http://localhost:3000/project](http://localhost:3000/project) is a simple form for registering a project (name required; participant, GitHub link, and web page optional). Registrations are shared across browsers through Neon Postgres. The page loads without a database URL; creating, listing, and deleting projects returns **503** until `DATABASE_URL` or `DATABASE_URL_POOLED` is set.
 
@@ -27,7 +27,8 @@ Project: `spacexai-grokbot-checkin` on team **Ivo's playground**
 ```
 Live (/):
   Luma guest.updated ──POST /api/luma/webhook──► Neon `bots` table ──SSE──► kiosk (/)
-  /admin Reset ──► DELETE bots + DELETE /api/projects (all Neon rows)
+  /admin Edit/Delete ──► PATCH/DELETE /api/bots/[id] ──► SSE update/delete ──► kiosk
+  /admin Remove all ──► DELETE bots + DELETE /api/projects (all Neon rows)
   (Without DATABASE_URL, bots fall back to process memory — fine for local only.)
 
 Demo (/demo) — separate, client-only:
@@ -48,7 +49,10 @@ Client physics (`src/lib/physics.ts`) applies soft float drift, circle–circle 
 |--------|------|---------|
 | `GET` | `/api/bots` | Current bot list |
 | `POST` | `/api/bots` | Spawn `{ "name": "…" }` |
-| `GET` | `/api/bots/stream` | SSE (`hello`, `spawn`, `reset`) |
+| `PATCH` | `/api/bots/[id]` | Edit `{ "name"?, "avatar"? }` (avatar must be a known `/avatars/…` path) |
+| `DELETE` | `/api/bots/[id]` | Delete one check-in |
+| `DELETE` | `/api/bots` | Delete every check-in |
+| `GET` | `/api/bots/stream` | SSE (`hello`, `spawn`, `update`, `delete`, `reset`) |
 | `POST` | `/api/luma/webhook` | Luma `guest.updated` → spawn a bot when the guest is checked in on `LUMA_EVENT_ID` |
 | `GET` | `/api/projects` | Project registrations, newest first |
 | `POST` | `/api/projects` | Create `{ "projectName", "participant"?, "githubUrl"?, "webUrl"? }` |
@@ -56,7 +60,7 @@ Client physics (`src/lib/physics.ts`) applies soft float drift, circle–circle 
 
 ## Project signup
 
-`/project` stores one registration per submit. The same project name may be registered more than once. There is no auth gate and no per-row delete. `/admin` Reset deletes every registration.
+`/project` stores one registration per submit. The same project name may be registered more than once. There is no auth gate and no per-row delete. `/admin` Remove all deletes every registration (and every check-in). `/admin` itself has no auth gate either.
 
 The participant field suggests names from the current check-in list (`GET /api/bots`, `Bot[].name`) when that list has names. A name that is not checked in can still be typed. If the bot list is empty, the field is plain text.
 
