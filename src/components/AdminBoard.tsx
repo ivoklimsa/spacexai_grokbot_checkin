@@ -320,6 +320,7 @@ export function AdminBoard() {
       >
         <button
           type="button"
+          id="admin-tab-checkins"
           role="tab"
           aria-selected={tab === "checkins"}
           onClick={() => setTab("checkins")}
@@ -333,6 +334,7 @@ export function AdminBoard() {
         </button>
         <button
           type="button"
+          id="admin-tab-projects"
           role="tab"
           aria-selected={tab === "projects"}
           onClick={() => setTab("projects")}
@@ -346,10 +348,17 @@ export function AdminBoard() {
         </button>
       </div>
 
-      {tab === "projects" ? <AdminProjectsBoard /> : null}
+      {/* Keep mounted so in-flight save/delete/remove-all cannot race a remount GET. */}
+      <div
+        role="tabpanel"
+        aria-labelledby="admin-tab-projects"
+        hidden={tab !== "projects"}
+      >
+        <AdminProjectsBoard />
+      </div>
 
       {tab === "checkins" ? (
-    <section className="flex flex-col gap-6" role="tabpanel">
+    <section className="flex flex-col gap-6" role="tabpanel" aria-labelledby="admin-tab-checkins">
       <header className="flex flex-wrap items-center justify-between gap-4">
         <h1 className="font-[family-name:var(--font-display)] text-2xl font-semibold tracking-tight">
           Check-ins
