@@ -56,10 +56,11 @@ export function AdminBoard() {
       const next = data.bots ?? [];
       setBots(next);
       setLoadError(null);
+      // Drop edit UI if the row vanished; never touch confirmRemoveAll here —
+      // only Cancel / Confirm (resetField) close that dialog.
       setEditingId((current) =>
         current && !next.some((bot) => bot.id === current) ? null : current,
       );
-      if (next.length === 0) setConfirmRemoveAll(false);
     } catch {
       if (seq !== requestSeq.current) return;
       // Load failures stay in loadError; mutationError is never touched here.
