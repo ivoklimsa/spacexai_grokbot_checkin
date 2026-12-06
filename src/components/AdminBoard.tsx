@@ -28,15 +28,16 @@ function formatRegisteredAt(createdAt: number): string {
 
 /**
  * Admin check-in list: server is the only source of truth.
- * Full-list GETs use a monotonic request sequence (last-request-wins).
- * SSE may patch the UI for snappiness but never invalidates an in-flight GET.
+ * Sequenced GET refreshes (last-request-wins). SSE carries no list state —
+ * every stream event only triggers refresh().
  */
 export function AdminBoard() {
   const [tab, setTab] = useState<AdminTab>("checkins");
   const [bots, setBots] = useState<Bot[] | null>(null);
   const [resetting, setResetting] = useState(false);
   const [confirmRemoveAll, setConfirmRemoveAll] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editAvatar, setEditAvatar] = useState("");
@@ -51,14 +52,21 @@ export function AdminBoard() {
       const data = (await response.json()) as { bots?: Bot[]; error?: string };
       if (seq !== requestSeq.current) return;
       if (!response.ok) {
-        setError(data.error ?? "Couldn't load check-ins");
+        setLoadError(data.error ?? "Couldn't load check-ins");
         setBots((prev) => prev ?? []);
         return;
       }
-      setBots(data.bots ?? []);
+      const next = data.bots ?? [];
+      setBots(next);
+      setLoadError(null);
+      setEditingId((current) =>
+        current && !next.some((bot) => bot.id === current) ? null : current,
+      );
+      if (next.length === 0) setConfirmRemoveAll(false);
     } catch {
       if (seq !== requestSeq.current) return;
-      setError("Couldn't load check-ins");
+      // Load failures stay in loadError; mutationError is never touched here.
+      setLoadError("Couldn't load check-ins");
       setBots((prev) => prev ?? []);
     }
   }, []);
@@ -78,42 +86,10 @@ export function AdminBoard() {
         const data = JSON.parse(message.data) as StreamPayload;
         switch (data.type) {
           case "hello":
-            // Full snapshot from the stream — still kick a sequenced GET so a
-            // concurrent mutation's refresh cannot be starved by this frame.
-            setBots(data.bots);
-            void refresh();
-            break;
           case "spawn":
-            setBots((prev) => {
-              if (prev === null) return prev;
-              if (prev.some((b) => b.id === data.bot.id)) {
-                return prev.map((b) => (b.id === data.bot.id ? data.bot : b));
-              }
-              return [...prev, data.bot].sort((a, b) => a.createdAt - b.createdAt);
-            });
-            void refresh();
-            break;
           case "update":
-            setBots((prev) => {
-              if (prev === null) return prev;
-              if (!prev.some((b) => b.id === data.bot.id)) {
-                return [...prev, data.bot].sort((a, b) => a.createdAt - b.createdAt);
-              }
-              return prev.map((b) => (b.id === data.bot.id ? data.bot : b));
-            });
-            void refresh();
-            break;
           case "delete":
-            setBots((prev) =>
-              prev === null ? prev : prev.filter((b) => b.id !== data.id),
-            );
-            setEditingId((current) => (current === data.id ? null : current));
-            void refresh();
-            break;
           case "reset":
-            setBots([]);
-            setEditingId(null);
-            setConfirmRemoveAll(false);
             void refresh();
             break;
           default: {
@@ -135,7 +111,7 @@ export function AdminBoard() {
   }, [refresh]);
 
   function startEdit(bot: Bot) {
-    setError(null);
+    setMutationError(null);
     setEditingId(bot.id);
     setEditName(bot.name);
     setEditAvatar(bot.avatar);
@@ -150,7 +126,7 @@ export function AdminBoard() {
   async function saveEdit(bot: Bot) {
     const name = editName.trim();
     if (!name) {
-      setError("Name is required");
+      setMutationError("Name is required");
       return;
     }
 
@@ -162,7 +138,7 @@ export function AdminBoard() {
     }
 
     setSavingId(bot.id);
-    setError(null);
+    setMutationError(null);
 
     try {
       const response = await fetch(`/api/bots/${encodeURIComponent(bot.id)}`, {
@@ -176,7 +152,9 @@ export function AdminBoard() {
       cancelEdit();
       await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't update check-in");
+      setMutationError(
+        err instanceof Error ? err.message : "Couldn't update check-in",
+      );
       await refresh();
     } finally {
       setSavingId(null);
@@ -185,7 +163,7 @@ export function AdminBoard() {
 
   async function deleteOne(bot: Bot) {
     setDeletingId(bot.id);
-    setError(null);
+    setMutationError(null);
     if (editingId === bot.id) cancelEdit();
 
     try {
@@ -197,7 +175,9 @@ export function AdminBoard() {
       }
       await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't delete check-in");
+      setMutationError(
+        err instanceof Error ? err.message : "Couldn't delete check-in",
+      );
       await refresh();
     } finally {
       setDeletingId(null);
@@ -206,7 +186,7 @@ export function AdminBoard() {
 
   async function resetField() {
     setResetting(true);
-    setError(null);
+    setMutationError(null);
     setConfirmRemoveAll(false);
     setEditingId(null);
     try {
@@ -220,7 +200,7 @@ export function AdminBoard() {
       await refresh();
     } catch (err) {
       const detail = err instanceof Error ? err.message : "Reset failed";
-      setError(`${detail}. Check-ins were not reset.`);
+      setMutationError(`${detail}. Check-ins were not reset.`);
       await refresh();
     } finally {
       setResetting(false);
@@ -228,6 +208,7 @@ export function AdminBoard() {
   }
 
   const busy = resetting || savingId !== null || deletingId !== null;
+  const error = mutationError ?? loadError;
 
   return (
     <div className="flex flex-col gap-6">
@@ -310,7 +291,7 @@ export function AdminBoard() {
               <button
                 type="button"
                 onClick={() => {
-                  setError(null);
+                  setMutationError(null);
                   setConfirmRemoveAll(true);
                 }}
                 disabled={busy || bots === null || bots.length === 0}
