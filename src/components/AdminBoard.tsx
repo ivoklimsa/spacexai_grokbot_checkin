@@ -1,15 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AVATARS } from "@/lib/avatars";
-import {
-  clearPersistedBots,
-  loadBots,
-  mergeBots,
-  removePersistedBot,
-  replacePersistedBots,
-  upsertPersistedBot,
-} from "@/lib/bot-persistence";
 import type { Bot, StreamEvent } from "@/lib/types";
 
 type HelloEvent = { type: "hello"; bots: Bot[] };
@@ -32,6 +24,11 @@ function formatRegisteredAt(createdAt: number): string {
   }).format(createdAt);
 }
 
+/**
+ * Admin check-in list: server is the only source of truth.
+ * Full-list GETs use a monotonic request sequence (last-request-wins).
+ * SSE may patch the UI for snappiness but never invalidates an in-flight GET.
+ */
 export function AdminBoard() {
   const [bots, setBots] = useState<Bot[] | null>(null);
   const [resetting, setResetting] = useState(false);
@@ -42,156 +39,80 @@ export function AdminBoard() {
   const [editAvatar, setEditAvatar] = useState("");
   const [savingId, setSavingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const listEpoch = useRef(0);
-  const pendingDeletes = useRef(new Set<string>());
-  const pendingUpdates = useRef(new Map<string, Bot>());
+  const requestSeq = useRef(0);
 
-  /** Invalidate in-flight GET/hello snapshots started before a local or SSE mutation. */
-  function bumpListEpoch() {
-    listEpoch.current += 1;
-  }
-
-  async function refreshBotsFromServer() {
-    const epoch = listEpoch.current;
+  const refresh = useCallback(async () => {
+    const seq = ++requestSeq.current;
     try {
-      const data = (await fetch("/api/bots", { cache: "no-store" }).then((r) =>
-        r.json(),
-      )) as { bots?: Bot[] };
-      if (epoch !== listEpoch.current) return;
-      const incoming = data.bots ?? [];
-      const withoutPendingDeletes = incoming.filter(
-        (bot) => !pendingDeletes.current.has(bot.id),
-      );
-      const withPendingUpdates = withoutPendingDeletes.map((bot) => {
-        const pending = pendingUpdates.current.get(bot.id);
-        return pending ?? bot;
-      });
-      replacePersistedBots(withPendingUpdates);
-      setBots(withPendingUpdates);
+      const response = await fetch("/api/bots", { cache: "no-store" });
+      const data = (await response.json()) as { bots?: Bot[]; error?: string };
+      if (seq !== requestSeq.current) return;
+      if (!response.ok) {
+        setError(data.error ?? "Couldn't load check-ins");
+        setBots((prev) => prev ?? []);
+        return;
+      }
+      setBots(data.bots ?? []);
     } catch {
-      if (epoch !== listEpoch.current) return;
-      setBots(loadBots());
+      if (seq !== requestSeq.current) return;
+      setError("Couldn't load check-ins");
+      setBots((prev) => prev ?? []);
     }
-  }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    let helloCount = 0;
-    // Snapshots from this connection are only applied while epoch stays here;
-    // local edits / realtime events bump it so a delayed first hello cannot
-    // overwrite a newer admin mutation.
-    const connectEpoch = listEpoch.current;
+    // Defer so the effect only subscribes; the GET applies via the callback.
+    const boot = window.setTimeout(() => {
+      if (!cancelled) void refresh();
+    }, 0);
+
     const source = new EventSource("/api/bots/stream");
-
-    const applyServerList = (incoming: Bot[], epoch: number) => {
-      if (cancelled || epoch !== listEpoch.current) return;
-      const withoutPendingDeletes = incoming.filter(
-        (bot) => !pendingDeletes.current.has(bot.id),
-      );
-      const withPendingUpdates = withoutPendingDeletes.map((bot) => {
-        const pending = pendingUpdates.current.get(bot.id);
-        return pending ?? bot;
-      });
-      replacePersistedBots(withPendingUpdates);
-      setBots(withPendingUpdates);
-    };
-
-    {
-      const epochAtStart = listEpoch.current;
-      void fetch("/api/bots", { cache: "no-store" })
-        .then((response) => response.json() as Promise<{ bots?: Bot[] }>)
-        .then((data) => {
-          applyServerList(data.bots ?? [], epochAtStart);
-        })
-        .catch(() => {
-          if (cancelled || listEpoch.current !== epochAtStart) return;
-          setBots(loadBots());
-        });
-    }
 
     source.onmessage = (message) => {
       if (cancelled) return;
       try {
         const data = JSON.parse(message.data) as StreamPayload;
         switch (data.type) {
-          case "hello": {
-            helloCount += 1;
-            if (helloCount === 1) {
-              // Initial hello was snapshotted at connect — drop it if anything
-              // newer already bumped the epoch.
-              applyServerList(data.bots, connectEpoch);
-            } else {
-              // EventSource reconnect: take the fresh full list.
-              bumpListEpoch();
-              applyServerList(data.bots, listEpoch.current);
-            }
+          case "hello":
+            // Full snapshot from the stream — still kick a sequenced GET so a
+            // concurrent mutation's refresh cannot be starved by this frame.
+            setBots(data.bots);
+            void refresh();
             break;
-          }
-          case "spawn": {
-            bumpListEpoch();
-            if (pendingDeletes.current.has(data.bot.id)) return;
+          case "spawn":
             setBots((prev) => {
-              const base = prev ?? loadBots();
-              const pending = pendingUpdates.current.get(data.bot.id) ?? data.bot;
-              const next = mergeBots(base, [pending]);
-              replacePersistedBots(next);
-              return next;
-            });
-            break;
-          }
-          case "update": {
-            bumpListEpoch();
-            if (pendingDeletes.current.has(data.bot.id)) return;
-            const pending = pendingUpdates.current.get(data.bot.id);
-            if (pending) {
-              // Drop the latch once the server matches our optimistic edit.
-              // If it differs, keep pending so an older echo cannot clobber us.
-              if (
-                pending.name === data.bot.name &&
-                pending.avatar === data.bot.avatar
-              ) {
-                pendingUpdates.current.delete(data.bot.id);
-              } else {
-                upsertPersistedBot(pending);
-                setBots((prev) => {
-                  const base = prev ?? loadBots();
-                  if (!base.some((b) => b.id === pending.id)) {
-                    return mergeBots(base, [pending]);
-                  }
-                  return base.map((b) => (b.id === pending.id ? pending : b));
-                });
-                break;
+              if (prev === null) return prev;
+              if (prev.some((b) => b.id === data.bot.id)) {
+                return prev.map((b) => (b.id === data.bot.id ? data.bot : b));
               }
-            }
-            upsertPersistedBot(data.bot);
+              return [...prev, data.bot].sort((a, b) => a.createdAt - b.createdAt);
+            });
+            void refresh();
+            break;
+          case "update":
             setBots((prev) => {
-              const base = prev ?? loadBots();
-              if (!base.some((b) => b.id === data.bot.id)) {
-                return mergeBots(base, [data.bot]);
+              if (prev === null) return prev;
+              if (!prev.some((b) => b.id === data.bot.id)) {
+                return [...prev, data.bot].sort((a, b) => a.createdAt - b.createdAt);
               }
-              return base.map((b) => (b.id === data.bot.id ? data.bot : b));
+              return prev.map((b) => (b.id === data.bot.id ? data.bot : b));
             });
+            void refresh();
             break;
-          }
-          case "delete": {
-            bumpListEpoch();
-            pendingDeletes.current.delete(data.id);
-            pendingUpdates.current.delete(data.id);
-            removePersistedBot(data.id);
-            setBots((prev) => (prev ?? loadBots()).filter((b) => b.id !== data.id));
+          case "delete":
+            setBots((prev) =>
+              prev === null ? prev : prev.filter((b) => b.id !== data.id),
+            );
             setEditingId((current) => (current === data.id ? null : current));
+            void refresh();
             break;
-          }
-          case "reset": {
-            bumpListEpoch();
-            pendingDeletes.current.clear();
-            pendingUpdates.current.clear();
-            clearPersistedBots();
+          case "reset":
             setBots([]);
             setEditingId(null);
             setConfirmRemoveAll(false);
+            void refresh();
             break;
-          }
           default: {
             const _exhaustive: never = data;
             void _exhaustive;
@@ -205,9 +126,10 @@ export function AdminBoard() {
 
     return () => {
       cancelled = true;
+      window.clearTimeout(boot);
       source.close();
     };
-  }, []);
+  }, [refresh]);
 
   function startEdit(bot: Bot) {
     setError(null);
@@ -229,65 +151,39 @@ export function AdminBoard() {
       return;
     }
 
-    const next: Bot = {
-      ...bot,
-      name,
-      avatar: editAvatar || bot.avatar,
-    };
-    const changed =
-      next.name !== bot.name || next.avatar !== bot.avatar;
-    if (!changed) {
+    const nextName = name;
+    const nextAvatar = editAvatar || bot.avatar;
+    if (nextName === bot.name && nextAvatar === bot.avatar) {
       cancelEdit();
       return;
     }
 
-    bumpListEpoch();
-    pendingUpdates.current.set(bot.id, next);
     setSavingId(bot.id);
     setError(null);
-    setBots((prev) =>
-      (prev ?? []).map((item) => (item.id === bot.id ? next : item)),
-    );
-    upsertPersistedBot(next);
 
     try {
       const response = await fetch(`/api/bots/${encodeURIComponent(bot.id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: next.name, avatar: next.avatar }),
+        body: JSON.stringify({ name: nextName, avatar: nextAvatar }),
       });
       if (!response.ok) {
         throw new Error(await readApiError(response, "Couldn't update check-in"));
       }
-      const data = (await response.json()) as { bot?: Bot };
-      // Clear the optimistic latch. Re-storing here left a sticky pending
-      // entry when the SSE echo had already cleared it, blocking later edits.
-      pendingUpdates.current.delete(bot.id);
-      if (data.bot) {
-        upsertPersistedBot(data.bot);
-        setBots((prev) =>
-          (prev ?? []).map((item) => (item.id === bot.id ? data.bot! : item)),
-        );
-      }
       cancelEdit();
+      await refresh();
     } catch (err) {
-      pendingUpdates.current.delete(bot.id);
       setError(err instanceof Error ? err.message : "Couldn't update check-in");
-      await refreshBotsFromServer();
+      await refresh();
     } finally {
       setSavingId(null);
     }
   }
 
   async function deleteOne(bot: Bot) {
-    bumpListEpoch();
-    pendingDeletes.current.add(bot.id);
-    pendingUpdates.current.delete(bot.id);
     setDeletingId(bot.id);
     setError(null);
     if (editingId === bot.id) cancelEdit();
-    setBots((prev) => (prev ?? []).filter((item) => item.id !== bot.id));
-    removePersistedBot(bot.id);
 
     try {
       const response = await fetch(`/api/bots/${encodeURIComponent(bot.id)}`, {
@@ -296,19 +192,16 @@ export function AdminBoard() {
       if (!response.ok) {
         throw new Error(await readApiError(response, "Couldn't delete check-in"));
       }
+      await refresh();
     } catch (err) {
-      pendingDeletes.current.delete(bot.id);
       setError(err instanceof Error ? err.message : "Couldn't delete check-in");
-      await refreshBotsFromServer();
+      await refresh();
     } finally {
       setDeletingId(null);
     }
   }
 
   async function resetField() {
-    bumpListEpoch();
-    pendingDeletes.current.clear();
-    pendingUpdates.current.clear();
     setResetting(true);
     setError(null);
     setConfirmRemoveAll(false);
@@ -340,11 +233,10 @@ export function AdminBoard() {
           await readApiError(botsResponse, "Check-in reset failed"),
         );
       }
-      clearPersistedBots();
-      setBots([]);
       if (projectsSkippedUnconfigured) {
         setError(null);
       }
+      await refresh();
     } catch (err) {
       const detail = err instanceof Error ? err.message : "Reset failed";
       setError(
@@ -352,7 +244,7 @@ export function AdminBoard() {
           ? "Project registrations were cleared, but check-in reset failed."
           : `${detail}. Check-ins were not reset.`,
       );
-      await refreshBotsFromServer();
+      await refresh();
     } finally {
       setResetting(false);
     }
