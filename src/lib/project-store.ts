@@ -43,6 +43,40 @@ export async function deleteAllProjects(): Promise<void> {
   await withSql((sql) => sql`DELETE FROM projects`);
 }
 
+export async function deleteProject(id: string): Promise<boolean> {
+  const trimmed = id.trim();
+  if (!trimmed) return false;
+  const rows = await withSql(
+    (sql) => sql`
+      DELETE FROM projects
+      WHERE id = ${trimmed}
+      RETURNING id
+    `,
+  );
+  return rows.length > 0;
+}
+
+export async function updateProject(
+  id: string,
+  input: ProjectInput,
+): Promise<Project | null> {
+  const trimmed = id.trim();
+  if (!trimmed) return null;
+  const rows = await withSql(
+    (sql) => sql`
+      UPDATE projects
+      SET
+        project_name = ${input.projectName},
+        participant = ${input.participant ?? null},
+        github_url = ${input.githubUrl ?? null},
+        web_url = ${input.webUrl ?? null}
+      WHERE id = ${trimmed}
+      RETURNING id, project_name, participant, github_url, web_url, created_at
+    `,
+  );
+  return rowToProject(rows[0] as ProjectRow);
+}
+
 export async function createProject(input: ProjectInput): Promise<Project> {
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();

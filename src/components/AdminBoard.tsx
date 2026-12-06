@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { AdminProjectsBoard } from "@/components/AdminProjectsBoard";
 import { AVATARS } from "@/lib/avatars";
 import {
   clearPersistedBots,
@@ -14,6 +15,7 @@ import type { Bot, StreamEvent } from "@/lib/types";
 
 type HelloEvent = { type: "hello"; bots: Bot[] };
 type StreamPayload = HelloEvent | StreamEvent;
+type AdminTab = "checkins" | "projects";
 
 async function readApiError(response: Response, fallback: string): Promise<string> {
   try {
@@ -33,6 +35,7 @@ function formatRegisteredAt(createdAt: number): string {
 }
 
 export function AdminBoard() {
+  const [tab, setTab] = useState<AdminTab>("checkins");
   const [bots, setBots] = useState<Bot[] | null>(null);
   const [resetting, setResetting] = useState(false);
   const [confirmRemoveAll, setConfirmRemoveAll] = useState(false);
@@ -281,27 +284,7 @@ export function AdminBoard() {
     setError(null);
     setConfirmRemoveAll(false);
     setEditingId(null);
-    let projectsCleared = false;
-    let projectsSkippedUnconfigured = false;
     try {
-      const projectsResponse = await fetch("/api/projects", { method: "DELETE" });
-      if (!projectsResponse.ok) {
-        // Without Neon, projects return 503 — check-ins still live in memory, so
-        // skip projects and continue with DELETE /api/bots.
-        if (projectsResponse.status === 503) {
-          projectsSkippedUnconfigured = true;
-        } else {
-          throw new Error(
-            await readApiError(
-              projectsResponse,
-              "Couldn't clear project registrations",
-            ),
-          );
-        }
-      } else {
-        projectsCleared = true;
-      }
-
       const botsResponse = await fetch("/api/bots", { method: "DELETE" });
       if (!botsResponse.ok) {
         throw new Error(
@@ -310,16 +293,9 @@ export function AdminBoard() {
       }
       clearPersistedBots();
       setBots([]);
-      if (projectsSkippedUnconfigured) {
-        setError(null);
-      }
     } catch (err) {
       const detail = err instanceof Error ? err.message : "Reset failed";
-      setError(
-        projectsCleared
-          ? "Project registrations were cleared, but check-in reset failed."
-          : `${detail}. Check-ins were not reset.`,
-      );
+      setError(`${detail}. Check-ins were not reset.`);
       try {
         const data = (await fetch("/api/bots", { cache: "no-store" }).then((r) =>
           r.json(),
@@ -336,7 +312,44 @@ export function AdminBoard() {
   const busy = resetting || savingId !== null || deletingId !== null;
 
   return (
-    <section className="flex flex-col gap-6">
+    <div className="flex flex-col gap-6">
+      <div
+        role="tablist"
+        aria-label="Admin sections"
+        className="flex flex-wrap gap-2 border-b border-zinc-300 pb-3"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "checkins"}
+          onClick={() => setTab("checkins")}
+          className={`rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+            tab === "checkins"
+              ? "bg-zinc-900 text-white"
+              : "border border-zinc-300 bg-white text-zinc-800 hover:bg-zinc-50"
+          }`}
+        >
+          Check-ins
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "projects"}
+          onClick={() => setTab("projects")}
+          className={`rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+            tab === "projects"
+              ? "bg-zinc-900 text-white"
+              : "border border-zinc-300 bg-white text-zinc-800 hover:bg-zinc-50"
+          }`}
+        >
+          Projects
+        </button>
+      </div>
+
+      {tab === "projects" ? <AdminProjectsBoard /> : null}
+
+      {tab === "checkins" ? (
+    <section className="flex flex-col gap-6" role="tabpanel">
       <header className="flex flex-wrap items-center justify-between gap-4">
         <h1 className="font-[family-name:var(--font-display)] text-2xl font-semibold tracking-tight">
           Check-ins
@@ -344,7 +357,7 @@ export function AdminBoard() {
         {confirmRemoveAll ? (
           <div className="flex flex-wrap items-center gap-2">
             <p className="text-sm text-zinc-600">
-              Remove all check-ins and project registrations?
+              Remove all check-ins?
             </p>
             <button
               type="button"
@@ -370,7 +383,7 @@ export function AdminBoard() {
               setError(null);
               setConfirmRemoveAll(true);
             }}
-            disabled={busy || bots === null}
+            disabled={busy || bots === null || bots.length === 0}
             className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-zinc-800 disabled:opacity-60"
           >
             Remove all
@@ -525,5 +538,7 @@ export function AdminBoard() {
         </table>
       )}
     </section>
+      ) : null}
+    </div>
   );
 }
