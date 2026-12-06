@@ -32,10 +32,6 @@ function formatRegisteredAt(createdAt: number): string {
   }).format(createdAt);
 }
 
-function sameBotFields(a: Bot, b: Bot): boolean {
-  return a.name === b.name && a.avatar === b.avatar && a.createdAt === b.createdAt;
-}
-
 export function AdminBoard() {
   const [bots, setBots] = useState<Bot[] | null>(null);
   const [resetting, setResetting] = useState(false);
@@ -104,17 +100,33 @@ export function AdminBoard() {
           case "update": {
             if (pendingDeletes.current.has(data.bot.id)) return;
             const pending = pendingUpdates.current.get(data.bot.id);
-            if (pending && sameBotFields(pending, data.bot)) {
-              pendingUpdates.current.delete(data.bot.id);
+            if (pending) {
+              // Drop the latch once the server matches our optimistic edit.
+              // If it differs, keep pending so an older echo cannot clobber us.
+              if (
+                pending.name === data.bot.name &&
+                pending.avatar === data.bot.avatar
+              ) {
+                pendingUpdates.current.delete(data.bot.id);
+              } else {
+                upsertPersistedBot(pending);
+                setBots((prev) => {
+                  const base = prev ?? loadBots();
+                  if (!base.some((b) => b.id === pending.id)) {
+                    return mergeBots(base, [pending]);
+                  }
+                  return base.map((b) => (b.id === pending.id ? pending : b));
+                });
+                break;
+              }
             }
-            const bot = pending ?? data.bot;
-            upsertPersistedBot(bot);
+            upsertPersistedBot(data.bot);
             setBots((prev) => {
               const base = prev ?? loadBots();
-              if (!base.some((b) => b.id === bot.id)) {
-                return mergeBots(base, [bot]);
+              if (!base.some((b) => b.id === data.bot.id)) {
+                return mergeBots(base, [data.bot]);
               }
-              return base.map((b) => (b.id === bot.id ? bot : b));
+              return base.map((b) => (b.id === data.bot.id ? data.bot : b));
             });
             break;
           }
@@ -203,8 +215,10 @@ export function AdminBoard() {
         throw new Error(await readApiError(response, "Couldn't update check-in"));
       }
       const data = (await response.json()) as { bot?: Bot };
+      // Clear the optimistic latch. Re-storing here left a sticky pending
+      // entry when the SSE echo had already cleared it, blocking later edits.
+      pendingUpdates.current.delete(bot.id);
       if (data.bot) {
-        pendingUpdates.current.set(bot.id, data.bot);
         upsertPersistedBot(data.bot);
         setBots((prev) =>
           (prev ?? []).map((item) => (item.id === bot.id ? data.bot! : item)),
@@ -356,7 +370,7 @@ export function AdminBoard() {
               setError(null);
               setConfirmRemoveAll(true);
             }}
-            disabled={busy || bots === null || bots.length === 0}
+            disabled={busy || bots === null}
             className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-zinc-800 disabled:opacity-60"
           >
             Remove all

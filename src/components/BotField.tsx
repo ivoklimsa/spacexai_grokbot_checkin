@@ -245,20 +245,25 @@ export function BotField({
     let source: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    // Bumped on every SSE mutation so an in-flight poll started earlier cannot
+    // overwrite a fresher spawn/update/delete/reset when its response lands.
+    let listEpoch = 0;
 
     // Server list is source of truth for membership and name/avatar fields so
     // admin delete/update (and cross-instance reconcile) stick across polls.
-    const applyServerList = (incoming: Bot[]) => {
+    const applyServerList = (incoming: Bot[], epoch: number) => {
+      if (cancelled || epoch !== listEpoch) return;
       if (!ephemeral) replacePersistedBots(incoming);
       applyBotList(incoming, { animateNew: false });
     };
 
     const pullBots = () => {
+      const epochAtStart = listEpoch;
       void fetch("/api/bots", { cache: "no-store" })
         .then((r) => r.json())
         .then((data: { bots?: Bot[] }) => {
           if (cancelled || !data.bots) return;
-          applyServerList(data.bots);
+          applyServerList(data.bots, epochAtStart);
         })
         .catch(() => undefined);
     };
@@ -272,18 +277,23 @@ export function BotField({
           const data = JSON.parse(message.data) as StreamPayload;
           switch (data.type) {
             case "hello":
-              applyServerList(data.bots);
+              listEpoch += 1;
+              applyServerList(data.bots, listEpoch);
               break;
             case "spawn":
+              listEpoch += 1;
               upsertBot(data.bot, { animateNew: true });
               break;
             case "update":
+              listEpoch += 1;
               upsertBot(data.bot, { animateNew: false });
               break;
             case "delete":
+              listEpoch += 1;
               removeBot(data.id);
               break;
             case "reset":
+              listEpoch += 1;
               clearPersistedBots();
               setBots([]);
               bodiesRef.current.clear();

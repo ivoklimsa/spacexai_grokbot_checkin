@@ -356,12 +356,19 @@ export type KnownBotSnapshot = Map<string, { name: string; avatar: string }>;
 /**
  * Push spawn/update/delete/reset events for bots that changed on another
  * serverless instance. Call from long-lived SSE connections.
+ *
+ * Diffs against a snapshot of `known` taken at call time so concurrent SSE
+ * mutations to the live map cannot skew the comparison mid-query. The caller
+ * must merge `events` into its live map (do not replace the live map wholesale
+ * with `known` from this result — that can revive stale rows).
  */
 export async function reconcileFromDatabase(
   known: KnownBotSnapshot,
-): Promise<{ known: KnownBotSnapshot; events: StreamEvent[] }> {
+): Promise<{ baseline: KnownBotSnapshot; events: StreamEvent[] }> {
+  const baseline: KnownBotSnapshot = new Map(known);
+
   if (!isDatabaseConfigured()) {
-    return { known, events: [] };
+    return { baseline, events: [] };
   }
 
   let bots: Bot[];
@@ -369,22 +376,21 @@ export async function reconcileFromDatabase(
     bots = await listBotsFromDb();
   } catch (error) {
     console.error("Bot reconcile failed", safeDbError(error));
-    return { known, events: [] };
+    return { baseline, events: [] };
   }
 
-  const next: KnownBotSnapshot = new Map();
+  const nextIds = new Set(bots.map((b) => b.id));
   const events: StreamEvent[] = [];
 
-  if (known.size > 0 && bots.length === 0) {
+  if (baseline.size > 0 && bots.length === 0) {
     forgetAll();
     events.push({ type: "reset" });
-    return { known: next, events };
+    return { baseline, events };
   }
 
   for (const bot of bots) {
     remember(bot);
-    next.set(bot.id, { name: bot.name, avatar: bot.avatar });
-    const prev = known.get(bot.id);
+    const prev = baseline.get(bot.id);
     if (!prev) {
       events.push({ type: "spawn", bot });
     } else if (prev.name !== bot.name || prev.avatar !== bot.avatar) {
@@ -392,13 +398,13 @@ export async function reconcileFromDatabase(
     }
   }
 
-  for (const id of known.keys()) {
-    if (!next.has(id)) {
+  for (const id of baseline.keys()) {
+    if (!nextIds.has(id)) {
       forget(id);
       events.push({ type: "delete", id });
     }
   }
 
-  return { known: next, events };
+  return { baseline, events };
 }
 
