@@ -1,17 +1,11 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import {
-  clearPersistedBots,
-  loadBots,
-  mergeBots,
-} from "@/lib/bot-persistence";
-import type { Bot } from "@/lib/types";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AVATARS } from "@/lib/avatars";
+import type { Bot, StreamEvent } from "@/lib/types";
 
 type HelloEvent = { type: "hello"; bots: Bot[] };
-type SpawnEvent = { type: "spawn"; bot: Bot };
-type ResetEvent = { type: "reset" };
-type StreamPayload = HelloEvent | SpawnEvent | ResetEvent;
+type StreamPayload = HelloEvent | StreamEvent;
 
 async function readApiError(response: Response, fallback: string): Promise<string> {
   try {
@@ -30,47 +24,77 @@ function formatRegisteredAt(createdAt: number): string {
   }).format(createdAt);
 }
 
+/**
+ * Admin check-in list: server is the only source of truth.
+ * Sequenced GET refreshes (last-request-wins). SSE carries no list state —
+ * every stream event only triggers refresh().
+ */
 export function AdminBoard() {
   const [bots, setBots] = useState<Bot[] | null>(null);
   const [resetting, setResetting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const listEpoch = useRef(0);
+  const [confirmRemoveAll, setConfirmRemoveAll] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editAvatar, setEditAvatar] = useState("");
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const requestSeq = useRef(0);
+
+  const refresh = useCallback(async () => {
+    const seq = ++requestSeq.current;
+    try {
+      const response = await fetch("/api/bots", { cache: "no-store" });
+      const data = (await response.json()) as { bots?: Bot[]; error?: string };
+      if (seq !== requestSeq.current) return;
+      if (!response.ok) {
+        setLoadError(data.error ?? "Couldn't load check-ins");
+        setBots((prev) => prev ?? []);
+        return;
+      }
+      const next = data.bots ?? [];
+      setBots(next);
+      setLoadError(null);
+      // Drop edit UI if the row vanished; never touch confirmRemoveAll here —
+      // only Cancel / Confirm (resetField) close that dialog.
+      setEditingId((current) =>
+        current && !next.some((bot) => bot.id === current) ? null : current,
+      );
+    } catch {
+      if (seq !== requestSeq.current) return;
+      // Load failures stay in loadError; mutationError is never touched here.
+      setLoadError("Couldn't load check-ins");
+      setBots((prev) => prev ?? []);
+    }
+  }, []);
 
   useEffect(() => {
-    const epochAtStart = listEpoch.current;
     let cancelled = false;
-    let helloCount = 0;
+    // Defer so the effect only subscribes; the GET applies via the callback.
+    const boot = window.setTimeout(() => {
+      if (!cancelled) void refresh();
+    }, 0);
+
     const source = new EventSource("/api/bots/stream");
-
-    const applyServerList = (incoming: Bot[]) => {
-      if (cancelled || listEpoch.current !== epochAtStart) return;
-      setBots(mergeBots(loadBots(), incoming));
-    };
-
-    void fetch("/api/bots", { cache: "no-store" })
-      .then((response) => response.json() as Promise<{ bots?: Bot[] }>)
-      .then((data) => {
-        applyServerList(data.bots ?? []);
-      })
-      .catch(() => {
-        if (cancelled || listEpoch.current !== epochAtStart) return;
-        setBots(loadBots());
-      });
 
     source.onmessage = (message) => {
       if (cancelled) return;
       try {
         const data = JSON.parse(message.data) as StreamPayload;
-        if (data.type === "hello") {
-          helloCount += 1;
-          if (helloCount === 1 && listEpoch.current !== epochAtStart) return;
-          setBots(mergeBots(loadBots(), data.bots));
-        } else if (data.type === "spawn") {
-          setBots((prev) => mergeBots(prev ?? loadBots(), [data.bot]));
-        } else if (data.type === "reset") {
-          listEpoch.current += 1;
-          clearPersistedBots();
-          setBots([]);
+        switch (data.type) {
+          case "hello":
+          case "spawn":
+          case "update":
+          case "delete":
+          case "reset":
+            void refresh();
+            break;
+          default: {
+            const _exhaustive: never = data;
+            void _exhaustive;
+            break;
+          }
         }
       } catch {
         // Ignore malformed frames.
@@ -79,52 +103,136 @@ export function AdminBoard() {
 
     return () => {
       cancelled = true;
+      window.clearTimeout(boot);
       source.close();
     };
-  }, []);
+  }, [refresh]);
+
+  function startEdit(bot: Bot) {
+    setMutationError(null);
+    setEditingId(bot.id);
+    setEditName(bot.name);
+    setEditAvatar(bot.avatar);
+  }
+
+  function cancelEdit() {
+    setEditingId(null);
+    setEditName("");
+    setEditAvatar("");
+  }
+
+  async function saveEdit(bot: Bot) {
+    const name = editName.trim();
+    if (!name) {
+      setMutationError("Name is required");
+      return;
+    }
+
+    const nextName = name;
+    const nextAvatar = editAvatar || bot.avatar;
+    if (nextName === bot.name && nextAvatar === bot.avatar) {
+      cancelEdit();
+      return;
+    }
+
+    setSavingId(bot.id);
+    setMutationError(null);
+
+    try {
+      const response = await fetch(`/api/bots/${encodeURIComponent(bot.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: nextName, avatar: nextAvatar }),
+      });
+      if (!response.ok) {
+        throw new Error(await readApiError(response, "Couldn't update check-in"));
+      }
+      cancelEdit();
+      await refresh();
+    } catch (err) {
+      setMutationError(
+        err instanceof Error ? err.message : "Couldn't update check-in",
+      );
+      await refresh();
+    } finally {
+      setSavingId(null);
+    }
+  }
+
+  async function deleteOne(bot: Bot) {
+    setDeletingId(bot.id);
+    setMutationError(null);
+    if (editingId === bot.id) cancelEdit();
+
+    try {
+      const response = await fetch(`/api/bots/${encodeURIComponent(bot.id)}`, {
+        method: "DELETE",
+      });
+      if (!response.ok) {
+        throw new Error(await readApiError(response, "Couldn't delete check-in"));
+      }
+      await refresh();
+    } catch (err) {
+      setMutationError(
+        err instanceof Error ? err.message : "Couldn't delete check-in",
+      );
+      await refresh();
+    } finally {
+      setDeletingId(null);
+    }
+  }
 
   async function resetField() {
-    listEpoch.current += 1;
     setResetting(true);
-    setError(null);
+    setMutationError(null);
+    setConfirmRemoveAll(false);
+    setEditingId(null);
     let projectsCleared = false;
+    let projectsSkippedUnconfigured = false;
     try {
       const projectsResponse = await fetch("/api/projects", { method: "DELETE" });
       if (!projectsResponse.ok) {
-        throw new Error(
-          await readApiError(
-            projectsResponse,
-            "Couldn't clear project registrations",
-          ),
-        );
+        // Without Neon, projects return 503 — check-ins still live in memory, so
+        // skip projects and continue with DELETE /api/bots.
+        if (projectsResponse.status === 503) {
+          projectsSkippedUnconfigured = true;
+        } else {
+          throw new Error(
+            await readApiError(
+              projectsResponse,
+              "Couldn't clear project registrations",
+            ),
+          );
+        }
+      } else {
+        projectsCleared = true;
       }
-      projectsCleared = true;
 
       const botsResponse = await fetch("/api/bots", { method: "DELETE" });
       if (!botsResponse.ok) {
-        throw new Error("Check-in reset failed");
+        throw new Error(
+          await readApiError(botsResponse, "Check-in reset failed"),
+        );
       }
-      clearPersistedBots();
-      setBots([]);
+      if (projectsSkippedUnconfigured) {
+        setMutationError(null);
+      }
+      await refresh();
     } catch (err) {
       const detail = err instanceof Error ? err.message : "Reset failed";
-      setError(
+      setMutationError(
         projectsCleared
           ? "Project registrations were cleared, but check-in reset failed."
           : `${detail}. Check-ins were not reset.`,
       );
-      try {
-        const data = (await fetch("/api/bots", { cache: "no-store" }).then((r) =>
-          r.json(),
-        )) as { bots?: Bot[] };
-        setBots(mergeBots(loadBots(), data.bots ?? []));
-      } catch {
-        setBots(loadBots());
-      }
+      await refresh();
     } finally {
       setResetting(false);
     }
   }
+
+  const busy = resetting || savingId !== null || deletingId !== null;
+  const error = mutationError ?? loadError;
 
   return (
     <section className="flex flex-col gap-6">
@@ -132,17 +240,48 @@ export function AdminBoard() {
         <h1 className="font-[family-name:var(--font-display)] text-2xl font-semibold tracking-tight">
           Check-ins
         </h1>
-        <button
-          type="button"
-          onClick={() => void resetField()}
-          disabled={resetting}
-          className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-zinc-800 disabled:opacity-60"
-        >
-          {resetting ? "Resetting…" : "Reset"}
-        </button>
+        {confirmRemoveAll ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-sm text-zinc-600">
+              Remove all check-ins and project registrations?
+            </p>
+            <button
+              type="button"
+              onClick={() => void resetField()}
+              disabled={busy}
+              className="rounded-lg bg-red-700 px-4 py-2 text-sm font-semibold text-white transition hover:bg-red-600 disabled:opacity-60"
+            >
+              {resetting ? "Removing…" : "Confirm remove all"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmRemoveAll(false)}
+              disabled={resetting}
+              className="rounded-lg border border-zinc-300 bg-white px-4 py-2 text-sm font-medium text-zinc-800 transition hover:bg-zinc-50 disabled:opacity-60"
+            >
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setMutationError(null);
+              setConfirmRemoveAll(true);
+            }}
+            disabled={busy || bots === null}
+            className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-zinc-800 disabled:opacity-60"
+          >
+            Remove all
+          </button>
+        )}
       </header>
 
-      {error ? <p className="text-sm text-red-700">{error}</p> : null}
+      {error ? (
+        <p role="alert" className="text-sm text-red-700">
+          {error}
+        </p>
+      ) : null}
 
       {bots === null ? (
         <p className="text-sm text-zinc-500">Loading check-ins…</p>
@@ -155,20 +294,132 @@ export function AdminBoard() {
               <th scope="col" className="py-2 pr-4 font-medium">
                 Name
               </th>
-              <th scope="col" className="py-2 font-medium">
+              <th scope="col" className="hidden py-2 pr-4 font-medium sm:table-cell">
                 Registered at
+              </th>
+              <th scope="col" className="py-2 font-medium">
+                Actions
               </th>
             </tr>
           </thead>
           <tbody>
-            {bots.map((bot) => (
-              <tr key={bot.id} className="border-b border-zinc-200">
-                <td className="py-3 pr-4">{bot.name}</td>
-                <td className="py-3 tabular-nums">
-                  {formatRegisteredAt(bot.createdAt)}
-                </td>
-              </tr>
-            ))}
+            {bots.map((bot) => {
+              const isEditing = editingId === bot.id;
+              const rowBusy =
+                savingId === bot.id || deletingId === bot.id || resetting;
+
+              return (
+                <tr key={bot.id} className="border-b border-zinc-200 align-top">
+                  <td className="py-3 pr-4">
+                    {isEditing ? (
+                      <div className="flex flex-col gap-3">
+                        <label className="flex flex-col gap-1">
+                          <span className="text-xs font-medium text-zinc-500">
+                            Name
+                          </span>
+                          <input
+                            type="text"
+                            value={editName}
+                            onChange={(event) => setEditName(event.target.value)}
+                            disabled={rowBusy}
+                            className="w-full max-w-xs rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm outline-none focus:border-zinc-500 focus:ring-2 focus:ring-zinc-200"
+                            autoComplete="off"
+                          />
+                        </label>
+                        <fieldset disabled={rowBusy} className="flex flex-col gap-1.5">
+                          <legend className="text-xs font-medium text-zinc-500">
+                            Avatar
+                          </legend>
+                          <div className="flex flex-wrap gap-2">
+                            {AVATARS.map((avatar) => {
+                              const selected = editAvatar === avatar;
+                              return (
+                                <button
+                                  key={avatar}
+                                  type="button"
+                                  onClick={() => setEditAvatar(avatar)}
+                                  aria-pressed={selected}
+                                  className={`rounded-lg border p-1 transition ${
+                                    selected
+                                      ? "border-zinc-900 ring-2 ring-zinc-300"
+                                      : "border-zinc-200 hover:border-zinc-400"
+                                  }`}
+                                >
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img
+                                    src={avatar}
+                                    alt=""
+                                    width={40}
+                                    height={40}
+                                    className="h-10 w-10 object-contain"
+                                  />
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </fieldset>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-3">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={bot.avatar}
+                          alt=""
+                          width={36}
+                          height={36}
+                          className="h-9 w-9 shrink-0 object-contain"
+                        />
+                        <span>{bot.name}</span>
+                      </div>
+                    )}
+                  </td>
+                  <td className="hidden py-3 pr-4 tabular-nums sm:table-cell">
+                    {formatRegisteredAt(bot.createdAt)}
+                  </td>
+                  <td className="py-3">
+                    {isEditing ? (
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void saveEdit(bot)}
+                          disabled={rowBusy}
+                          className="rounded-lg bg-zinc-900 px-3 py-1.5 text-sm font-semibold text-white transition hover:bg-zinc-800 disabled:opacity-60"
+                        >
+                          {savingId === bot.id ? "Saving…" : "Save"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={cancelEdit}
+                          disabled={rowBusy}
+                          className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm font-medium text-zinc-800 transition hover:bg-zinc-50 disabled:opacity-60"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => startEdit(bot)}
+                          disabled={busy}
+                          className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm font-medium text-zinc-800 transition hover:bg-zinc-50 disabled:opacity-60"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void deleteOne(bot)}
+                          disabled={busy}
+                          className="rounded-lg border border-red-200 bg-white px-3 py-1.5 text-sm font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-60"
+                        >
+                          {deletingId === bot.id ? "Deleting…" : "Delete"}
+                        </button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       )}

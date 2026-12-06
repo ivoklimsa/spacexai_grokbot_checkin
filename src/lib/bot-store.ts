@@ -1,4 +1,4 @@
-import { randomAvatar } from "./avatars";
+import { AVATARS, randomAvatar } from "./avatars";
 import {
   getSql,
   isDatabaseConfigured,
@@ -6,6 +6,8 @@ import {
   type Sql,
 } from "./db";
 import type { Bot, StreamEvent } from "./types";
+
+const AVATAR_SET = new Set<string>(AVATARS);
 
 type Listener = (event: StreamEvent) => void;
 
@@ -42,6 +44,10 @@ function broadcast(event: StreamEvent) {
 
 function remember(bot: Bot) {
   getStore().bots.set(bot.id, bot);
+}
+
+function forget(id: string) {
+  getStore().bots.delete(id);
 }
 
 function forgetAll() {
@@ -147,6 +153,34 @@ async function deleteAllBotsDb(): Promise<void> {
   await sql`DELETE FROM bots`;
 }
 
+async function deleteBotDb(id: string): Promise<boolean> {
+  const sql = getSql();
+  await ensureSchema(sql);
+  const rows = await sql`
+    DELETE FROM bots
+    WHERE id = ${id}
+    RETURNING id
+  `;
+  return rows.length > 0;
+}
+
+async function updateBotDb(
+  id: string,
+  patch: { name?: string; avatar?: string },
+): Promise<Bot | null> {
+  const sql = getSql();
+  await ensureSchema(sql);
+  const rows = await sql`
+    UPDATE bots
+    SET
+      name = COALESCE(${patch.name ?? null}, name),
+      avatar = COALESCE(${patch.avatar ?? null}, avatar)
+    WHERE id = ${id}
+    RETURNING id, name, avatar, created_at
+  `;
+  return rowToBot(rows[0] as BotRow | undefined);
+}
+
 /**
  * Current bot list. Uses Neon when DATABASE_URL(_POOLED) is set so every
  * serverless instance shares the same check-ins; otherwise process memory.
@@ -236,6 +270,78 @@ export async function resetBots(): Promise<void> {
   broadcast({ type: "reset" });
 }
 
+export async function deleteBot(id: string): Promise<boolean> {
+  const trimmed = id.trim();
+  if (!trimmed) return false;
+
+  if (!isDatabaseConfigured()) {
+    if (!getStore().bots.has(trimmed)) return false;
+    forget(trimmed);
+    broadcast({ type: "delete", id: trimmed });
+    return true;
+  }
+
+  try {
+    const deleted = await deleteBotDb(trimmed);
+    if (!deleted && !getStore().bots.has(trimmed)) return false;
+    forget(trimmed);
+    broadcast({ type: "delete", id: trimmed });
+    return true;
+  } catch (error) {
+    console.error("Bot delete failed", safeDbError(error));
+    throw error;
+  }
+}
+
+export async function updateBot(
+  id: string,
+  input: { name?: string; avatar?: string },
+): Promise<Bot | null> {
+  const trimmed = id.trim();
+  if (!trimmed) return null;
+
+  const patch: { name?: string; avatar?: string } = {};
+  if (typeof input.name === "string") {
+    const name = input.name.trim();
+    if (!name) return null;
+    patch.name = name;
+  }
+  if (typeof input.avatar === "string") {
+    const avatar = input.avatar.trim();
+    if (!AVATAR_SET.has(avatar)) return null;
+    patch.avatar = avatar;
+  }
+  if (patch.name === undefined && patch.avatar === undefined) return null;
+
+  if (!isDatabaseConfigured()) {
+    const existing = getStore().bots.get(trimmed);
+    if (!existing) return null;
+    const next: Bot = {
+      ...existing,
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.avatar !== undefined ? { avatar: patch.avatar } : {}),
+    };
+    remember(next);
+    broadcast({ type: "update", bot: next });
+    return next;
+  }
+
+  try {
+    const saved = await updateBotDb(trimmed, patch);
+    if (!saved) {
+      // Row missing in DB — clear a stale memory entry if any.
+      forget(trimmed);
+      return null;
+    }
+    remember(saved);
+    broadcast({ type: "update", bot: saved });
+    return saved;
+  } catch (error) {
+    console.error("Bot update failed", safeDbError(error));
+    throw error;
+  }
+}
+
 export function subscribe(listener: Listener): () => void {
   const store = getStore();
   store.listeners.add(listener);
@@ -244,15 +350,25 @@ export function subscribe(listener: Listener): () => void {
   };
 }
 
+/** Snapshot used by SSE reconcile to detect cross-instance create/update/delete. */
+export type KnownBotSnapshot = Map<string, { name: string; avatar: string }>;
+
 /**
- * Push spawn/reset events for bots that appeared (or vanished via reset) on
- * another serverless instance. Call from long-lived SSE connections.
+ * Push spawn/update/delete/reset events for bots that changed on another
+ * serverless instance. Call from long-lived SSE connections.
+ *
+ * Diffs against a snapshot of `known` taken at call time so concurrent SSE
+ * mutations to the live map cannot skew the comparison mid-query. The caller
+ * must merge `events` into its live map (do not replace the live map wholesale
+ * with `known` from this result — that can revive stale rows).
  */
 export async function reconcileFromDatabase(
-  knownIds: Set<string>,
-): Promise<{ knownIds: Set<string>; events: StreamEvent[] }> {
+  known: KnownBotSnapshot,
+): Promise<{ baseline: KnownBotSnapshot; events: StreamEvent[] }> {
+  const baseline: KnownBotSnapshot = new Map(known);
+
   if (!isDatabaseConfigured()) {
-    return { knownIds, events: [] };
+    return { baseline, events: [] };
   }
 
   let bots: Bot[];
@@ -260,24 +376,35 @@ export async function reconcileFromDatabase(
     bots = await listBotsFromDb();
   } catch (error) {
     console.error("Bot reconcile failed", safeDbError(error));
-    return { knownIds, events: [] };
+    return { baseline, events: [] };
   }
 
   const nextIds = new Set(bots.map((b) => b.id));
   const events: StreamEvent[] = [];
 
-  if (knownIds.size > 0 && nextIds.size === 0) {
+  if (baseline.size > 0 && bots.length === 0) {
     forgetAll();
     events.push({ type: "reset" });
-    return { knownIds: nextIds, events };
+    return { baseline, events };
   }
 
   for (const bot of bots) {
     remember(bot);
-    if (!knownIds.has(bot.id)) {
+    const prev = baseline.get(bot.id);
+    if (!prev) {
       events.push({ type: "spawn", bot });
+    } else if (prev.name !== bot.name || prev.avatar !== bot.avatar) {
+      events.push({ type: "update", bot });
     }
   }
 
-  return { knownIds: nextIds, events };
+  for (const id of baseline.keys()) {
+    if (!nextIds.has(id)) {
+      forget(id);
+      events.push({ type: "delete", id });
+    }
+  }
+
+  return { baseline, events };
 }
+
