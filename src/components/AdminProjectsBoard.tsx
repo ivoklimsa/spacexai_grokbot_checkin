@@ -37,7 +37,7 @@ function sameProjectFields(a: Project, b: Project): boolean {
 export function AdminProjectsBoard({ active }: { active: boolean }) {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [mutationError, setMutationError] = useState<string | null>(null);
   // Only Cancel / Confirm (removeAll) clear this — never the active-tab refetch.
   const [confirmRemoveAll, setConfirmRemoveAll] = useState(false);
   const [resetting, setResetting] = useState(false);
@@ -48,11 +48,30 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
   const [editWebUrl, setEditWebUrl] = useState("");
   const [savingId, setSavingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [reloading, setReloading] = useState(false);
   const mutationEpoch = useRef(0);
   const busyRef = useRef(false);
 
   const busy = resetting || savingId !== null || deletingId !== null;
   busyRef.current = busy;
+
+  async function applyProjectsFetch(isStale: () => boolean): Promise<void> {
+    try {
+      const response = await fetch("/api/projects", { cache: "no-store" });
+      const data = (await response.json()) as ProjectListResponse;
+      if (isStale()) return;
+      if (!response.ok) {
+        // Keep the last good list; stay null only before the first success.
+        setLoadError(data.error ?? "Couldn't load projects");
+        return;
+      }
+      setProjects(data.projects ?? []);
+      setLoadError(null);
+    } catch {
+      if (isStale()) return;
+      setLoadError("Couldn't load projects");
+    }
+  }
 
   useEffect(() => {
     if (!active || busy) return;
@@ -60,36 +79,12 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
     let cancelled = false;
     const epochAtStart = mutationEpoch.current;
 
-    void (async () => {
-      try {
-        const response = await fetch("/api/projects", { cache: "no-store" });
-        const data = (await response.json()) as ProjectListResponse;
-        if (
-          cancelled ||
-          busyRef.current ||
-          mutationEpoch.current !== epochAtStart
-        ) {
-          return;
-        }
-        if (!response.ok) {
-          setLoadError(data.error ?? "Couldn't load projects");
-          setProjects(null);
-          return;
-        }
-        setProjects(data.projects ?? []);
-        setLoadError(null);
-      } catch {
-        if (
-          cancelled ||
-          busyRef.current ||
-          mutationEpoch.current !== epochAtStart
-        ) {
-          return;
-        }
-        setLoadError("Couldn't load projects");
-        setProjects(null);
-      }
-    })();
+    void applyProjectsFetch(
+      () =>
+        cancelled ||
+        busyRef.current ||
+        mutationEpoch.current !== epochAtStart,
+    );
 
     return () => {
       cancelled = true;
@@ -106,12 +101,25 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
     setLoadError(null);
   }
 
+  async function retryLoad() {
+    if (busy || reloading) return;
+    const epochAtStart = mutationEpoch.current;
+    setReloading(true);
+    try {
+      await applyProjectsFetch(
+        () => busyRef.current || mutationEpoch.current !== epochAtStart,
+      );
+    } finally {
+      setReloading(false);
+    }
+  }
+
   function beginMutation() {
     mutationEpoch.current += 1;
   }
 
   function startEdit(project: Project) {
-    setError(null);
+    setMutationError(null);
     setEditingId(project.id);
     setEditProjectName(project.projectName);
     setEditParticipant(project.participant ?? "");
@@ -130,7 +138,7 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
   async function saveEdit(project: Project) {
     const projectName = editProjectName.replace(/\s+/g, " ").trim();
     if (!projectName) {
-      setError("Project name is required");
+      setMutationError("Project name is required");
       return;
     }
 
@@ -155,7 +163,7 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
 
     beginMutation();
     setSavingId(project.id);
-    setError(null);
+    setMutationError(null);
     setProjects((prev) =>
       (prev ?? []).map((item) => (item.id === project.id ? next : item)),
     );
@@ -187,7 +195,9 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
       }
       cancelEdit();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't update project");
+      setMutationError(
+        err instanceof Error ? err.message : "Couldn't update project",
+      );
       try {
         await refreshList();
       } catch (refreshErr) {
@@ -205,7 +215,7 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
   async function deleteOne(project: Project) {
     beginMutation();
     setDeletingId(project.id);
-    setError(null);
+    setMutationError(null);
     if (editingId === project.id) cancelEdit();
     setProjects((prev) => (prev ?? []).filter((item) => item.id !== project.id));
 
@@ -218,7 +228,9 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
         throw new Error(await readApiError(response, "Couldn't delete project"));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't delete project");
+      setMutationError(
+        err instanceof Error ? err.message : "Couldn't delete project",
+      );
       try {
         await refreshList();
       } catch (refreshErr) {
@@ -236,7 +248,7 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
   async function removeAll() {
     beginMutation();
     setResetting(true);
-    setError(null);
+    setMutationError(null);
     setConfirmRemoveAll(false);
     setEditingId(null);
     try {
@@ -249,8 +261,10 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
       setProjects([]);
       setLoadError(null);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Couldn't clear project registrations",
+      setMutationError(
+        err instanceof Error
+          ? err.message
+          : "Couldn't clear project registrations",
       );
       try {
         await refreshList();
@@ -299,7 +313,7 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
           <button
             type="button"
             onClick={() => {
-              setError(null);
+              setMutationError(null);
               setConfirmRemoveAll(true);
             }}
             disabled={busy || !canRemoveAll}
@@ -310,20 +324,32 @@ export function AdminProjectsBoard({ active }: { active: boolean }) {
         )}
       </header>
 
-      {error ? (
+      {mutationError ? (
         <p role="alert" className="text-sm text-red-700">
-          {error}
+          {mutationError}
         </p>
       ) : null}
       {loadError ? (
-        <p role="alert" className="text-sm text-red-700">
-          {loadError}
-        </p>
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-3 text-sm text-red-700"
+        >
+          <p>{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void retryLoad()}
+            disabled={busy || reloading}
+            className="rounded-lg border border-red-200 bg-white px-3 py-1.5 text-sm font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-60"
+          >
+            {reloading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
       ) : null}
 
       {projects === null && !loadError ? (
         <p className="text-sm text-zinc-500">Loading projects…</p>
-      ) : projects !== null && projects.length === 0 ? (
+      ) : projects === null && loadError ? null : projects !== null &&
+        projects.length === 0 ? (
         <p>No projects yet</p>
       ) : projects !== null ? (
         <table className="w-full border-collapse text-left text-sm">
